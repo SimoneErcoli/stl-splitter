@@ -199,7 +199,9 @@ class Handler(BaseHTTPRequestHandler):
                 depth = float(box.get("depth") or 0) or diag * 2      # 0 = fino in fondo al modello
                 pl.bounded, pl.center, pl.u = True, p, np.asarray(box["u"], dtype=float)
                 pl.w, pl.h, pl.depth = float(box["w"]), float(box["h"]), depth
-                pl.side = 1 if float(box.get("side", 1)) >= 0 else -1
+                side = float(box.get("side", 0) or 0)
+                pl.side = 0 if side == 0 else (1 if side > 0 else -1)
+                pl.mode = "box" if box.get("mode") == "box" else "piece"
                 if pl.w <= 0 or pl.h <= 0:
                     return self.error(f"{pl.label}: larghezza e altezza del riquadro devono essere > 0")
             planes.append(pl)

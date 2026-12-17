@@ -20,12 +20,19 @@ si apre il browser su `http://127.0.0.1:8780` con l'anteprima 3D.
 2. Aggiungi i tagli con i pulsanti **X / Y / Z** e spostali col cursore, oppure premi
    **Calcola tagli automatici per il piatto** dopo aver scelto la stampante.
    Il taglio selezionato si può inclinare e si sposta con un **doppio clic** sul modello.
-   - **Tagli parziali (riquadro):** spunta *Limita a un riquadro* per staccare solo una parte
-     piccola (un'ala, un braccio, una coda) senza tagliare tutto il modello. Imposti larghezza,
-     altezza e centro del riquadro, il lato da staccare e, se serve, la profondità. Viene staccato
-     solo il materiale dentro il volume evidenziato; il doppio clic centra il riquadro sul punto
-     cliccato. Se il riquadro taglia materiale anche sui bordi (non solo sul piano) compare un avviso:
-     allargalo o spostalo.
+   - **Tagliare solo una parte (es. una gamba sola):**
+     1. aggiungi un taglio e fai doppio clic sul modello all'altezza dove vuoi tagliare;
+     2. premi **🖱 Seleziona la zona da tagliare col mouse**: la vista si mette perpendicolare al
+        piano e mostra la sezione del modello (in arancione);
+     3. **trascina** un riquadro attorno al pezzo da staccare (rotella = zoom, tasto destro = sposta,
+        *Guarda dall'altro lato* se serve), poi **Fine** o Esc.
+
+     Con *Cosa staccare = Il pezzo intero che attraversa la zona* (predefinito) il piano taglia solo
+     dentro la zona e si stacca tutto il pezzo che la attraversa (la gamba col piede), mentre il resto
+     rimane unito. *Lato da staccare = Auto* sceglie da solo il lato giusto; puoi forzarlo con +/−.
+     In alternativa *Solo il volume del riquadro* stacca solo il materiale dentro il parallelepipedo
+     (con profondità regolabile). Le misure della zona si possono anche correggere a mano.
+     Se il taglio interessa anche materiale fuori dalla zona compare un avviso.
 3. Scegli il tipo e le misure dei pin, poi **Scomponi**.
 4. Controlla la vista esplosa (cursore *Esplosione*), scarica le singole parti o tutto in ZIP.
    I file vengono salvati anche in `output/<nome>_parti/` (pulsante *Apri cartella*).

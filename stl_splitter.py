@@ -43,10 +43,13 @@ class CutPlane:
     offset: float           # distanza dall'origine lungo la normale
     label: str
     # --- taglio limitato a un riquadro (opzionale) ---------------------------
-    # Se bounded=True si stacca solo il materiale dentro il parallelepipedo che ha
-    # per base il rettangolo w x h (centrato in `center`, lati lungo u e n x u)
-    # e si estende per `depth` mm dal lato `side` (+1 = verso la normale).
+    # Il rettangolo w x h sul piano è centrato in `center`, con lati lungo u e n x u.
+    # mode="piece": il piano taglia solo i pezzi che lo attraversano dentro il
+    #   rettangolo; si stacca l'intero pezzo dal lato `side` (es. una sola gamba).
+    # mode="box": si stacca solo il materiale nel parallelepipedo rettangolo x `depth`.
+    # side: +1 verso la normale, -1 opposto, 0 = scelta automatica.
     bounded: bool = False
+    mode: str = "piece"
     center: np.ndarray | None = None
     u: np.ndarray | None = None
     w: float = 0.0
@@ -76,9 +79,10 @@ class CutPlane:
         F[:3, 3] = self.center if self.center is not None else self.origin
         return F
 
-    def region(self) -> m3d.Manifold:
-        """Solido del materiale da staccare (solo per tagli limitati)."""
-        z0 = 0.0 if self.side > 0 else -self.depth
+    def region(self, side: int | None = None) -> m3d.Manifold:
+        """Solido del materiale da staccare (tagli limitati in modalità box)."""
+        side = self.side if side is None else side
+        z0 = 0.0 if side >= 0 else -self.depth
         box = m3d.Manifold.cube((self.w, self.h, self.depth)).translate((-self.w / 2, -self.h / 2, z0))
         return box.transform(T34(self.frame()))
 
@@ -401,12 +405,9 @@ def split_all(man: m3d.Manifold, planes: list[CutPlane], min_volume: float, warn
         hit = False
         for part in parts:
             if pl.bounded:
-                region = pl.region()
-                inside = part.man ^ region
-                pieces = (inside, part.man - region)
-                if not inside.is_empty() and inside.volume() > 1e-6:
-                    hit = True
-                    check_box_walls(inside, pl, warnings)
+                cut = piece_cut if pl.mode == "piece" else box_cut
+                pieces, did = cut(part.man, pl, warnings)
+                hit = hit or did
             else:
                 pieces = part.man.split_by_plane(tuple(pl.normal), pl.offset)
             for piece in pieces:
@@ -419,7 +420,9 @@ def split_all(man: m3d.Manifold, planes: list[CutPlane], min_volume: float, warn
                     new_parts.append(Part(comp))
         parts = new_parts
         if pl.bounded and not hit:
-            warnings.append(f"taglio {pl.label}: il riquadro non contiene materiale, nessun taglio eseguito")
+            warnings.append(f"taglio {pl.label}: il riquadro non intercetta materiale, nessun taglio eseguito")
+        if pl.bounded and getattr(pl, "chosen", None):
+            pl.label += " · stacca " + ", ".join(sorted(pl.chosen))
 
     # registra le facce di taglio effettivamente toccate da ogni parte
     for part in parts:
@@ -449,20 +452,77 @@ def split_all(man: m3d.Manifold, planes: list[CutPlane], min_volume: float, warn
     return parts
 
 
-def check_box_walls(inside: m3d.Manifold, pl: CutPlane, warnings: list):
-    """Avvisa se il riquadro taglia materiale anche sui lati (non solo sul piano)."""
-    if inside.volume() < 1e-6:
-        return
+def side_name(pl: CutPlane, side: int) -> str:
+    ax = int(np.argmax(np.abs(pl.normal)))
+    sign = side * np.sign(pl.normal[ax])
+    return f"lato {'+' if sign > 0 else '−'}{'XYZ'[ax]}"
+
+
+def wall_area(inside: m3d.Manifold, pl: CutPlane) -> float:
+    """Superficie del pezzo staccato che giace sulle pareti laterali/di fondo del riquadro."""
+    if inside.is_empty() or inside.volume() < 1e-6:
+        return 0.0
     tm = manifold_to_trimesh(inside)
     F = pl.frame()
     loc = (tm.triangles_center - F[:3, 3]) @ F[:3, :3]
     tol = 1e-3
     on_wall = ((np.abs(np.abs(loc[:, 0]) - pl.w / 2) < tol) | (np.abs(np.abs(loc[:, 1]) - pl.h / 2) < tol)
                | (np.abs(np.abs(loc[:, 2]) - pl.depth) < tol))
-    wall_area = tm.area_faces[on_wall].sum()
-    if wall_area > 0.5:
+    return float(tm.area_faces[on_wall].sum())
+
+
+def box_cut(man: m3d.Manifold, pl: CutPlane, warnings: list):
+    """Stacca solo il materiale dentro il parallelepipedo del riquadro."""
+    best = None
+    for side in ((1, -1) if pl.side == 0 else (pl.side,)):
+        inside = man ^ pl.region(side)
+        if inside.is_empty() or inside.volume() < 1e-6:
+            continue
+        score = (round(wall_area(inside, pl)), inside.volume())
+        if best is None or score < best[0]:
+            best = (score, side, inside)
+    if best is None:
+        return [man], False
+    (walls, _), side, inside = best
+    if walls > 0.5:
         warnings.append(f"taglio {pl.label}: il riquadro taglia anche materiale sui bordi "
-                        f"({wall_area:.0f} mm²) — ingrandiscilo o spostalo se non era voluto")
+                        f"({walls:.0f} mm²) — ingrandiscilo o spostalo se non era voluto")
+    pl.chosen = getattr(pl, "chosen", set()) | {side_name(pl, side)}
+    return [inside, man - pl.region(side)], True
+
+
+def piece_cut(man: m3d.Manifold, pl: CutPlane, warnings: list):
+    """Taglia col piano solo dentro il riquadro: si staccano i pezzi che attraversano
+    il riquadro dal lato scelto, il resto viene lasciato unito."""
+    pos, neg = man.split_by_plane(tuple(pl.normal), pl.offset)
+    L, rect = pl.to_local(), pl.rect_local()
+    info = {}
+    for side, piece in ((1, pos), (-1, neg)):
+        touching, others, outside, vol = [], [], 0.0, 0.0
+        for comp in ([] if piece.is_empty() else piece.decompose()):
+            sec = section(comp, L, side * EPS_SLICE)
+            if sec.intersection(rect).area > 0.5:
+                touching.append(comp)
+                outside += sec.difference(rect).area
+                vol += comp.volume()
+            else:
+                others.append(comp)
+        info[side] = (touching, others, outside, vol)
+    sides = [sd for sd in (1, -1) if info[sd][0]]
+    if pl.side != 0:
+        sides = [sd for sd in sides if sd == pl.side]
+    if not sides:
+        return [man], False
+    # automatico: il lato i cui pezzi stanno tutti dentro il riquadro; a pari merito il più piccolo
+    side = min(sides, key=lambda sd: (round(info[sd][2]), info[sd][3]))
+    touching, others, outside, _ = info[side]
+    rest = [neg if side > 0 else pos] + others
+    rest = m3d.Manifold.batch_boolean(rest, m3d.OpType.Add) if len(rest) > 1 else rest[0]
+    if outside > 1.0:
+        warnings.append(f"taglio {pl.label}: il pezzo staccato attraversa il piano anche fuori dal riquadro "
+                        f"({outside:.0f} mm²) e lì viene tagliato comunque — allarga il riquadro o cambia lato")
+    pl.chosen = getattr(pl, "chosen", set()) | {side_name(pl, side)}
+    return touching + [rest], True
 
 
 def add_pins(parts: list[Part], planes: list[CutPlane], s: Settings, warnings: list) -> list[dict]:
@@ -508,7 +568,8 @@ def add_pins(parts: list[Part], planes: list[CutPlane], s: Settings, warnings: l
                         n = s.pins_per_face
                     else:
                         n = 1 + int(cpoly.area // s.area_per_pin)
-                        n = max(1, min(s.max_pins, max(n, 2 if cpoly.area > 600 else 1)))
+                        # almeno 2 pin (se ci stanno) per impedire la rotazione
+                        n = max(1, min(s.max_pins, max(n, 2)))
                     # distribuisce i pin sui sotto-poligoni sicuri, il più grande prima
                     subpolys.sort(key=lambda p: p.area, reverse=True)
                     total = sum(p.area for p in subpolys)

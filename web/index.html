@@ -61,6 +61,13 @@
   #view { position: absolute; inset: 0; }
   #hint { position: absolute; left: 12px; bottom: 10px; color: var(--muted); font-size: 11.5px; background: #ffffffcc; padding: 4px 8px; border-radius: 6px; pointer-events: none; }
   #topbar { position: absolute; top: 10px; left: 12px; display: flex; gap: 8px; }
+  #drawbar { position: absolute; top: 52px; left: 50%; transform: translateX(-50%); width: max-content; display: none; gap: 10px; align-items: center;
+    background: #1d2129; color: #fff; padding: 8px 10px 8px 14px; border-radius: 10px; font-size: 12.5px; z-index: 4; box-shadow: 0 4px 16px #0003; max-width: calc(100% - 24px); }
+  #drawbar .muted { color: #b8bec9; }
+  #drawbar button { background: #343a46; flex: none; color: #fff; border-color: #4a5160; white-space: nowrap; }
+  #drawbar button.ok { background: var(--accent); border-color: var(--accent); font-weight: 600; }
+  button.drawbtn { width: 100%; background: #fff4f0; border-color: #f3c3b4; color: var(--accent-2); font-weight: 600; padding: 7px; }
+  button.drawing { width: 100%; background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; padding: 7px; }
   #busy { position: absolute; inset: 0; background: #f4f5f7cc; display: none; align-items: center; justify-content: center; flex-direction: column; gap: 10px; font-size: 14px; z-index: 5; }
   .spin { width: 34px; height: 34px; border: 3px solid #ddd; border-top-color: var(--accent); border-radius: 50%; animation: s 0.8s linear infinite; }
   @keyframes s { to { transform: rotate(360deg); } }
@@ -193,6 +200,11 @@
     <div id="topbar" style="display:none">
       <div class="seg"><button id="vModel" class="on">Modello e tagli</button><button id="vResult" disabled>Risultato</button></div>
     </div>
+    <div id="drawbar">
+      <span><b>Trascina</b> per disegnare la zona da tagliare<br><span class="muted">rotella: zoom · tasto destro: sposta · Esc: fine</span></span>
+      <button id="drawFlip">Guarda dall'altro lato</button>
+      <button id="drawDone" class="ok">Fine</button>
+    </div>
     <div id="hint">Trascina: ruota · Tasto destro: sposta · Rotella: zoom</div>
     <div id="busy"><div class="spin"></div><div id="busymsg">Elaborazione…</div></div>
   </main>
@@ -216,6 +228,7 @@ THREE.Object3D.DEFAULT_UP.set(0, 0, 1);
 const view = $("view");
 const renderer = new THREE.WebGLRenderer({ antialias: true });
 renderer.setPixelRatio(window.devicePixelRatio);
+renderer.localClippingEnabled = true;
 view.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0xeef0f3);
@@ -242,7 +255,7 @@ window.addEventListener("resize", resize); resize();
 
 // ---------------------------------------------------------------- stato
 let model = null;        // {bounds, extent, center, size}
-let cuts = [];           // {id, axis, pos, tiltA, tiltB, bounded, w, h, cu, cv, side, depth}
+let cuts = [];           // {id, axis, pos, tiltA, tiltB, bounded, mode, w, h, cu, cv, side, depth}
 let selected = null;
 let nextId = 1;
 let result = null;
@@ -282,7 +295,11 @@ async function showModel(info, resetCam) {
   const geo = await new STLLoader().loadAsync("/api/model.stl?t=" + Date.now());
   geo.computeVertexNormals();
   modelGroup.clear();
+  if (draw) exitDraw();
   modelGroup.add(new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ color: 0xb9bec7, roughness: 0.55, metalness: 0.05, flatShading: true })));
+  // "tappo" della sezione: le facce interne viste attraverso il taglio, in colore pieno
+  const cap = new THREE.Mesh(geo, new THREE.MeshBasicMaterial({ color: 0xe9967a, side: THREE.BackSide }));
+  cap.visible = false; modelGroup.add(cap); modelGroup.userData.cap = cap;
   const [bmin, bmax] = info.bounds.map((b) => new THREE.Vector3(...b));
   model = { ...info, bmin, bmax, center: bmin.clone().add(bmax).multiplyScalar(0.5), size: bmax.clone().sub(bmin) };
   const diag = model.size.length();
@@ -318,8 +335,9 @@ function cutAxes(c) {
   return { n: AX[c.axis].clone().applyQuaternion(q), u: AX[a].clone().applyQuaternion(q), v: AX[b].clone().applyQuaternion(q) };
 }
 function cutNormal(c) { return cutAxes(c).n; }
+function cutBase(c) { const p = model.center.clone(); p[c.axis] = c.pos; return p; }   // punto del piano
 function cutPoint(c) {
-  const p = model.center.clone(); p[c.axis] = c.pos;
+  const p = cutBase(c);
   if (!c.bounded) return p;
   const { u, v } = cutAxes(c), [a, b] = OTHERS[c.axis];
   return p.addScaledVector(u, c.cu - model.center[a]).addScaledVector(v, c.cv - model.center[b]);
@@ -330,7 +348,7 @@ function cutLabel(c) {
 }
 function newCut(axis, pos) {
   return { id: nextId++, axis, pos: pos ?? +(model.center[axis]).toFixed(1), tiltA: 0, tiltB: 0,
-           bounded: false, w: 0, h: 0, cu: 0, cv: 0, side: 1, depth: 0 };
+           bounded: false, mode: "piece", w: 0, h: 0, cu: 0, cv: 0, side: 0, depth: 0 };
 }
 function enableBox(c) {
   const [a, b] = OTHERS[c.axis];
@@ -358,28 +376,37 @@ function renderCuts() {
   for (const c of cuts) {
     const lo = model.bmin[c.axis], hi = model.bmax[c.axis];
     const [a, b] = OTHERS[c.axis], A = a.toUpperCase(), B = b.toUpperCase(), X = c.axis.toUpperCase();
+    const drawing = draw && draw.c === c;
     const el = document.createElement("div");
     el.className = "cut" + (c.id === selected ? " sel" : "");
     el.innerHTML = `
       <div class="head"><span class="badge b${c.axis}">${X}</span>
         <input type="range" min="${lo}" max="${hi}" step="0.1" value="${c.pos}">
         <input type="number" step="0.5" value="${c.pos}" style="width:70px"> <span class="muted small">mm</span>
-        ${c.bounded ? `<span class="small" title="Taglio limitato a un riquadro">▭</span>` : ""}
+        ${c.bounded ? `<span class="small" title="Taglio limitato a una zona">▭</span>` : ""}
         <button class="x" title="Elimina">×</button></div>
       <div class="tilt">
-        <div class="row"><label class="small">Inclina attorno a ${A}</label><input type="number" data-t="tiltA" value="${c.tiltA}" step="5" min="-80" max="80" style="width:60px"><span class="small muted">°</span></div>
-        <div class="row"><label class="small">Inclina attorno a ${B}</label><input type="number" data-t="tiltB" value="${c.tiltB}" step="5" min="-80" max="80" style="width:60px"><span class="small muted">°</span></div>
-        <div class="row" style="margin-top:6px"><label><input type="checkbox" data-box ${c.bounded ? "checked" : ""}> <b>Limita a un riquadro</b> <span class="muted small">(stacca solo una parte)</span></label></div>
+        <button data-draw class="${drawing ? "drawing" : "drawbtn"}">${drawing ? "✓ Fine selezione" : "🖱 Seleziona la zona da tagliare col mouse"}</button>
+        <div class="row" style="margin-top:6px"><label><input type="checkbox" data-box ${c.bounded ? "checked" : ""}> <b>Limita a una zona</b> <span class="muted small">(stacca solo una parte)</span></label></div>
         ${c.bounded ? `
+          <div class="row"><label class="small" style="flex:0 0 92px">Cosa staccare</label>
+            <select data-mode style="flex:1">
+              <option value="piece" ${c.mode !== "box" ? "selected" : ""}>Il pezzo intero che attraversa la zona</option>
+              <option value="box" ${c.mode === "box" ? "selected" : ""}>Solo il volume del riquadro</option>
+            </select></div>
           ${field(`Larghezza (${A})`, "w", 1, Math.ceil(model.size[a] * 1.2), 0.5, c.w)}
           ${field(`Altezza (${B})`, "h", 1, Math.ceil(model.size[b] * 1.2), 0.5, c.h)}
           ${field(`Centro ${A}`, "cu", Math.floor(model.bmin[a]), Math.ceil(model.bmax[a]), 0.5, c.cu)}
           ${field(`Centro ${B}`, "cv", Math.floor(model.bmin[b]), Math.ceil(model.bmax[b]), 0.5, c.cv)}
           <div class="row"><label class="small" style="flex:0 0 92px">Lato da staccare</label>
-            <div class="seg"><button data-side="1" class="${c.side > 0 ? "on" : ""}">verso +${X}</button><button data-side="-1" class="${c.side < 0 ? "on" : ""}">verso −${X}</button></div></div>
-          <div class="row"><label class="small" style="flex:0 0 92px">Profondità</label>
-            <input type="number" data-k="depth" value="${c.depth}" step="5" min="0" style="width:62px"><span class="small muted">mm (0 = fino in fondo)</span></div>
-          <div class="small muted">Viene staccato solo il materiale dentro il riquadro, dal lato indicato. Doppio clic sul modello per centrarlo.</div>` : ""}
+            <div class="seg"><button data-side="0" class="${!c.side ? "on" : ""}">Auto</button><button data-side="1" class="${c.side > 0 ? "on" : ""}">+${X}</button><button data-side="-1" class="${c.side < 0 ? "on" : ""}">−${X}</button></div></div>
+          ${c.mode === "box" ? `<div class="row"><label class="small" style="flex:0 0 92px">Profondità</label>
+            <input type="number" data-k="depth" value="${c.depth}" step="5" min="0" style="width:62px"><span class="small muted">mm (0 = fino in fondo)</span></div>` : ""}
+          <div class="small muted">${c.mode === "box"
+            ? "Si stacca solo il materiale dentro il volume evidenziato."
+            : "Il piano taglia solo dentro la zona: si stacca il pezzo che la attraversa (es. una sola gamba), il resto rimane unito."}</div>` : ""}
+        <div class="row"><label class="small">Inclina attorno a ${A}</label><input type="number" data-t="tiltA" value="${c.tiltA}" step="5" min="-80" max="80" style="width:60px"><span class="small muted">°</span></div>
+        <div class="row"><label class="small">Inclina attorno a ${B}</label><input type="number" data-t="tiltB" value="${c.tiltB}" step="5" min="-80" max="80" style="width:60px"><span class="small muted">°</span></div>
         <div class="small muted">Range ${X}: ${fmt(lo)} … ${fmt(hi)} mm</div>
       </div>`;
     const [rng, num] = el.querySelectorAll(".head input");
@@ -387,7 +414,7 @@ function renderCuts() {
     rng.oninput = () => set(rng.value);
     num.onchange = () => set(num.value);
     num.oninput = () => { if (num.value !== "" && !isNaN(+num.value)) { c.pos = Math.min(hi, Math.max(lo, +num.value)); rng.value = c.pos; markDirty(); drawPlanes(); } };
-    el.querySelectorAll("[data-t]").forEach((inp) => inp.oninput = () => { c[inp.dataset.t] = +inp.value || 0; markDirty(); drawPlanes(); });
+    el.querySelectorAll("[data-t]").forEach((inp) => inp.oninput = () => { c[inp.dataset.t] = +inp.value || 0; markDirty(); if (drawing) enterDraw(c, draw.flip); else drawPlanes(); });
     el.querySelectorAll("[data-field]").forEach((row) => {
       const k = row.dataset.field, [r, n] = row.querySelectorAll("input");
       r.oninput = () => { c[k] = +r.value; n.value = +(+r.value).toFixed(2); markDirty(); drawPlanes(); };
@@ -395,10 +422,13 @@ function renderCuts() {
     });
     el.querySelectorAll("[data-k]").forEach((inp) => inp.oninput = () => { c[inp.dataset.k] = Math.max(0, +inp.value || 0); markDirty(); drawPlanes(); });
     el.querySelectorAll("[data-side]").forEach((btn) => btn.onclick = (e) => { e.stopPropagation(); c.side = +btn.dataset.side; markDirty(); renderCuts(); });
+    const sel = el.querySelector("[data-mode]");
+    if (sel) sel.onchange = () => { c.mode = sel.value; markDirty(); renderCuts(); };
     const chk = el.querySelector("[data-box]");
-    chk.onchange = () => { if (chk.checked) enableBox(c); else c.bounded = false; markDirty(); renderCuts(); };
-    el.querySelector(".x").onclick = (e) => { e.stopPropagation(); cuts = cuts.filter((k) => k !== c); if (selected === c.id) selected = null; markDirty(); renderCuts(); };
-    el.onclick = () => { if (selected !== c.id) { selected = c.id; renderCuts(); } };
+    chk.onchange = () => { if (chk.checked) enableBox(c); else { c.bounded = false; if (drawing) exitDraw(); } markDirty(); renderCuts(); };
+    el.querySelector("[data-draw]").onclick = (e) => { e.stopPropagation(); if (drawing) exitDraw(); else { selected = c.id; enterDraw(c); } };
+    el.querySelector(".x").onclick = (e) => { e.stopPropagation(); if (drawing) exitDraw(); cuts = cuts.filter((k) => k !== c); if (selected === c.id) selected = null; markDirty(); renderCuts(); };
+    el.onclick = () => { if (selected !== c.id) { selected = c.id; if (draw && draw.c !== c) exitDraw(); renderCuts(); } };
     box.appendChild(el);
   }
   $("go").disabled = !model || !cuts.length;
@@ -408,32 +438,125 @@ function renderCuts() {
 function drawPlanes() {
   planeGroup.clear();
   if (!model) return;
+  if (draw) updateClip();
   const s = Math.max(model.size.x, model.size.y, model.size.z) * 1.25;
   const diag = model.size.length();
   for (const c of cuts) {
+    if (draw && draw.c !== c) continue;        // in selezione mostra solo il taglio attivo
     const { n, u, v } = cutAxes(c), p = cutPoint(c), sel = c.id === selected, col = AXCOL[c.axis];
     const basis = new THREE.Matrix4().makeBasis(u, v, n);
     const place = (o, at = p) => { o.quaternion.setFromRotationMatrix(basis); o.position.copy(at); planeGroup.add(o); };
-    const fill = (g, op) => new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: op, side: THREE.DoubleSide, depthWrite: false }));
-    const lines = (g, op) => new THREE.LineSegments(new THREE.EdgesGeometry(g), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: op }));
+    const fill = (g, op, top = false) => new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: col, transparent: true, opacity: op, side: THREE.DoubleSide, depthWrite: false, depthTest: !top }));
+    const lines = (g, op, top = false) => new THREE.LineSegments(new THREE.EdgesGeometry(g), new THREE.LineBasicMaterial({ color: col, transparent: true, opacity: op, depthTest: !top }));
     if (!c.bounded) {
       const g = new THREE.PlaneGeometry(s, s);
-      place(fill(g, sel ? 0.30 : 0.16)); place(lines(g, sel ? 1 : 0.5));
+      place(fill(g, draw ? 0.08 : sel ? 0.30 : 0.16)); place(lines(g, sel ? 1 : 0.5));
       continue;
     }
-    // riquadro sul piano + volume che verrà staccato
-    const g = new THREE.PlaneGeometry(c.w, c.h);
-    place(fill(g, sel ? 0.45 : 0.25)); place(lines(g, 1));
-    const d = c.depth > 0 ? c.depth : diag;
-    const bg = new THREE.BoxGeometry(c.w, c.h, d);
-    const bc = p.clone().addScaledVector(n, c.side * d / 2);
-    place(fill(bg, sel ? 0.07 : 0.04), bc); place(lines(bg, sel ? 0.55 : 0.3), bc);
-    const len = Math.max(8, Math.min(c.w, c.h) * 0.6);
-    planeGroup.add(new THREE.ArrowHelper(n.clone().multiplyScalar(c.side), p, len, col, len * 0.3, len * 0.2));
+    // zona sul piano (sempre visibile sopra il modello)
+    const g = new THREE.PlaneGeometry(Math.max(c.w, 0.1), Math.max(c.h, 0.1));
+    place(fill(g, sel ? 0.35 : 0.22, true)); place(lines(g, 1, true));
+    if (c.mode === "box" && !draw) {
+      const d = c.depth > 0 ? c.depth : diag;
+      const sides = c.side ? [c.side] : [1, -1];
+      for (const sd of sides) {
+        const bg = new THREE.BoxGeometry(c.w, c.h, d);
+        const bc = p.clone().addScaledVector(n, sd * d / 2);
+        place(fill(bg, sel ? 0.06 : 0.03), bc); place(lines(bg, sel ? 0.5 : 0.25), bc);
+      }
+    }
+    if (c.side && !draw) {
+      const len = Math.max(8, Math.min(c.w, c.h) * 0.6);
+      const arrow = new THREE.ArrowHelper(n.clone().multiplyScalar(c.side), p, len, col, len * 0.3, len * 0.2);
+      arrow.traverse((o) => { if (o.material) { o.material.depthTest = false; o.material.transparent = true; } });
+      planeGroup.add(arrow);
+    }
   }
 }
 
-// doppio clic sul modello: sposta il taglio selezionato (e centra il riquadro)
+// ---------------------------------------------------------------- selezione col mouse
+// Vista perpendicolare al piano, con il modello sezionato: si trascina per disegnare la zona.
+let draw = null;           // { c, flip, start }
+const clipPlane = new THREE.Plane();
+function updateClip() {
+  const c = draw.c, n = cutNormal(c), p = cutBase(c);
+  // si nasconde il materiale dal lato della telecamera (con un filo di margine)
+  const sgn = draw.flip ? -1 : 1;
+  clipPlane.normal.copy(n).multiplyScalar(-sgn);
+  clipPlane.constant = sgn * n.dot(p) + model.size.length() * 1e-4;
+}
+function setClipping(on) {
+  for (const o of modelGroup.children) o.material.clippingPlanes = on ? [clipPlane] : [];
+  if (modelGroup.userData.cap) modelGroup.userData.cap.visible = on;
+}
+function enterDraw(c, flip = false) {
+  if (!c.bounded) enableBox(c);
+  draw = { c, flip, start: null };
+  setView("model");
+  updateClip(); setClipping(true);
+  const { n, v } = cutAxes(c), p = cutPoint(c), sgn = flip ? -1 : 1;
+  const dist = model.size.length() * 1.3;
+  camera.up.copy(v);
+  camera.position.copy(p).addScaledVector(n, sgn * dist);
+  controls.target.copy(p);
+  controls.enableRotate = false;
+  controls.mouseButtons = { LEFT: null, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+  controls.update();
+  $("drawbar").style.display = "flex";
+  renderer.domElement.style.cursor = "crosshair";
+  renderCuts();
+}
+function exitDraw() {
+  if (!draw) return;
+  draw = null;
+  setClipping(false);
+  camera.up.set(0, 0, 1);
+  controls.enableRotate = true;
+  controls.mouseButtons = { LEFT: THREE.MOUSE.ROTATE, MIDDLE: THREE.MOUSE.DOLLY, RIGHT: THREE.MOUSE.PAN };
+  // vista 3D obliqua sulla zona appena scelta
+  const p = controls.target.clone(), diag = model.size.length();
+  camera.position.copy(p).add(new THREE.Vector3(0.9, -1.3, 0.8).multiplyScalar(diag * 0.75));
+  controls.update();
+  $("drawbar").style.display = "none";
+  renderer.domElement.style.cursor = "";
+  renderCuts();
+}
+$("drawDone").onclick = exitDraw;
+$("drawFlip").onclick = () => draw && enterDraw(draw.c, !draw.flip);
+window.addEventListener("keydown", (e) => { if (e.key === "Escape") exitDraw(); });
+
+function planeHit(ev, c) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1), camera);
+  const pl = new THREE.Plane().setFromNormalAndCoplanarPoint(cutNormal(c), cutBase(c));
+  return ray.ray.intersectPlane(pl, new THREE.Vector3());
+}
+function rectFrom(c, P, Q) {
+  const { u, v } = cutAxes(c), base = cutBase(c), [a, b] = OTHERS[c.axis];
+  const pu = P.clone().sub(base).dot(u), pv = P.clone().sub(base).dot(v);
+  const qu = Q.clone().sub(base).dot(u), qv = Q.clone().sub(base).dot(v);
+  c.w = +Math.abs(qu - pu).toFixed(1); c.h = +Math.abs(qv - pv).toFixed(1);
+  c.cu = +(model.center[a] + (pu + qu) / 2).toFixed(1); c.cv = +(model.center[b] + (pv + qv) / 2).toFixed(1);
+}
+renderer.domElement.addEventListener("pointerdown", (ev) => {
+  if (!draw || ev.button !== 0) return;
+  const P = planeHit(ev, draw.c); if (!P) return;
+  draw.start = P; draw.prev = { w: draw.c.w, h: draw.c.h, cu: draw.c.cu, cv: draw.c.cv };
+  renderer.domElement.setPointerCapture(ev.pointerId);
+});
+renderer.domElement.addEventListener("pointermove", (ev) => {
+  if (!draw || !draw.start) return;
+  const Q = planeHit(ev, draw.c); if (!Q) return;
+  rectFrom(draw.c, draw.start, Q); drawPlanes();
+});
+renderer.domElement.addEventListener("pointerup", (ev) => {
+  if (!draw || !draw.start) return;
+  draw.start = null;
+  if (draw.c.w < 1 || draw.c.h < 1) Object.assign(draw.c, draw.prev);   // un clic semplice non cancella la zona
+  markDirty(); renderCuts();
+});
+
+// doppio clic sul modello: sposta il taglio selezionato (e centra la zona)
 const ray = new THREE.Raycaster();
 function pick(ev, objs) {
   const r = renderer.domElement.getBoundingClientRect();
@@ -441,8 +564,8 @@ function pick(ev, objs) {
   return ray.intersectObjects(objs, true)[0];
 }
 renderer.domElement.addEventListener("dblclick", (ev) => {
-  if (!model || modelGroup.visible === false) return;
-  const hit = pick(ev, modelGroup.children); if (!hit) return;
+  if (!model || draw || modelGroup.visible === false) return;
+  const hit = pick(ev, modelGroup.children.filter((o) => o.visible)); if (!hit) return;
   let c = cuts.find((k) => k.id === selected);
   if (!c) { toast("Seleziona prima un taglio (o aggiungine uno)"); return; }
   c.pos = +hit.point[c.axis].toFixed(1);
@@ -478,7 +601,7 @@ $("go").onclick = async () => {
   try {
     const body = {
       cuts: cuts.map((c) => ({ normal: cutNormal(c).toArray(), point: cutPoint(c).toArray(), label: cutLabel(c),
-        bounded: c.bounded ? { u: cutAxes(c).u.toArray(), w: c.w, h: c.h, depth: c.depth, side: c.side } : null })),
+        bounded: c.bounded ? { u: cutAxes(c).u.toArray(), w: c.w, h: c.h, depth: c.depth, side: c.side, mode: c.mode } : null })),
       settings: settings(), orient: $("orient").checked, bed: bed(),
     };
     result = await api("/api/split", body);
@@ -565,6 +688,7 @@ $("reveal").onclick = () => fetch("/api/reveal", { method: "POST", body: "{}" })
 
 // ---------------------------------------------------------------- viste
 function setView(v) {
+  if (v === "result" && draw) exitDraw();
   const res = v === "result" && resultMeshes.length;
   modelGroup.visible = planeGroup.visible = !res;
   resultGroup.visible = !!res;
