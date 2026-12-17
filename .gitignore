@@ -221,3 +221,9 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# STL Splitter
+output/
+*_parti/
+.claude/
+.DS_Store
